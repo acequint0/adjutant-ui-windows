@@ -193,6 +193,12 @@
           <div class="subtitle" id="subtitle">COMMAND CONSOLE // GROK BUILD</div>
         </div>
       </div>
+      <div class="allow-meter" id="allow-meter" title="Weekly Grok allowance">
+        <span class="allow-tag">LEFT</span>
+        <span id="allow-left">--</span>
+        <span class="allow-bar" aria-hidden="true"><span id="allow-fill"></span></span>
+        <span id="allow-tok">-- TOK</span>
+      </div>
       <div class="ticks" aria-hidden="true"></div>
       <nav class="exfil" aria-label="Grok web surfaces">
         <a class="exfil-btn" id="btn-imagine" href="https://grok.com/imagine" target="_blank" rel="noopener noreferrer" title="Official Imagine — opens in a new window">IMAGINE</a>
@@ -262,6 +268,11 @@
               <div class="llama-off-hint" id="llama-off-hint">127.0.0.1:8080</div>
             </div>
           </div>
+          <div id="agent-install" hidden>
+            <div class="llama-off-title" id="agent-install-title">INSTALLING ADJUTANT FB</div>
+            <div class="llama-off-body" id="agent-install-body">npm install -g freebuff</div>
+            <div class="llama-off-hint" id="agent-install-hint">FIRST RUN</div>
+          </div>
         </div>
       </section>
     </main>
@@ -288,6 +299,17 @@
       <button type="button" id="btn-llamafile" class="dock-btn" aria-pressed="false" title="Wrap local llamafile at 127.0.0.1:8080">
         LLAMAFILE
       </button>
+      <span class="sep">/</span>
+      <div class="agent-dock" id="agent-dock">
+        <button type="button" id="btn-agent" class="dock-btn" aria-expanded="false" aria-haspopup="menu" aria-controls="agent-menu" title="Choose the coding agent this console wraps">
+          Coding agent
+        </button>
+        <div id="agent-menu" class="agent-menu" role="menu" hidden>
+          <button type="button" class="agent-choice" role="menuitemradio" data-provider="grok" aria-checked="true">Grok (adjutant)</button>
+          <button type="button" class="agent-choice" role="menuitemradio" data-provider="freebuff" aria-checked="false">Adjutant FB</button>
+          <div id="agent-note" class="agent-note" hidden></div>
+        </div>
+      </div>
       <span class="sep">/</span>
       <span id="meta-host">127.0.0.1</span>
       <span class="sep">/</span>

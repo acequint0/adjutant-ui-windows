@@ -1,18 +1,27 @@
-# Install Adjutant UI for Windows (user-local, no admin required).
+# Install Adjutant UI 0.2.8 for Windows (user-local, no admin required).
+# This script only installs 0.2.8-windows.
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
 #   .\install.ps1 -Prefix "$env:LOCALAPPDATA\adjutant-ui"
+#   .\install.ps1 -Freebuff
+#   .\install.ps1 -NoFreebuff
 [CmdletBinding()]
 param(
     [string]$Prefix = "",
     [switch]$NoPath,
-    [switch]$NoShortcut
+    [switch]$NoShortcut,
+    [switch]$Freebuff,
+    [switch]$NoFreebuff
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Version = (Get-Content (Join-Path $Root "VERSION") -ErrorAction SilentlyContinue | Select-Object -First 1)
-if (-not $Version) { $Version = "0.2.7-windows" }
+if ($Version) { $Version = $Version.Trim() }
+$Expected = "0.2.8-windows"
+if ($Version -ne $Expected) {
+    Write-Error "This installer only installs Adjutant UI $Expected (VERSION is '$Version')."
+}
 
 if (-not $Prefix) {
     $Prefix = $Root
@@ -96,11 +105,46 @@ if (-not $NoShortcut) {
     }
 }
 
+if ($Freebuff -and $NoFreebuff) {
+    Write-Error "Pass only one of -Freebuff or -NoFreebuff."
+}
+
+$installFreebuff = [bool]$Freebuff
+if (-not $Freebuff -and -not $NoFreebuff) {
+    $interactive = $false
+    try { $interactive = -not [Console]::IsInputRedirected } catch { $interactive = $false }
+    if ($interactive) {
+        $answer = Read-Host "Also install the freebuff agent? [y/N]"
+        if ($answer -match '^(y|yes)$') { $installFreebuff = $true }
+    }
+}
+
+$freebuffStatus = "not installed"
+if ($installFreebuff) {
+    if (Get-Command freebuff -ErrorAction SilentlyContinue) {
+        $freebuffStatus = "already installed"
+        Write-Host "freebuff agent is already installed."
+    } else {
+        $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+        if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
+        if (-not $npmCmd) {
+            Write-Error "Node.js npm is required to install the freebuff agent. Adjutant UI is installed. Re-run with -Freebuff after Node.js is on PATH."
+        }
+        Write-Host "Installing freebuff agent (npm install -g freebuff)"
+        & $npmCmd.Source install -g --no-fund --no-audit freebuff
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "npm install -g freebuff failed ($LASTEXITCODE). Adjutant UI is installed."
+        }
+        $freebuffStatus = "installed"
+    }
+}
+
 Write-Host ""
 Write-Host "Adjutant UI $Version installed."
 Write-Host "  command : $(Join-Path $Prefix 'adjutant.cmd')"
 Write-Host "  files   : $Prefix"
 Write-Host "  grok    : $(if ($agent) { $agent } else { 'not found (install Grok Build for the agent console)' })"
+Write-Host "  freebuff: $freebuffStatus"
 Write-Host ""
 Write-Host "Launch:    adjutant"
 Write-Host "Elevated:  adjutant --elevated"

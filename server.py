@@ -17,8 +17,11 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
+from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -30,8 +33,19 @@ PORT_DEFAULT = 4747
 UI_NAME = "adjutant-ui"
 LLAMAFILE_DEFAULT = "http://127.0.0.1:8080"
 LLAMAFILE_WAIT_DEFAULT = 90
+PROVIDER_GROK = "grok"
+PROVIDER_FREEBUFF = "freebuff"
+PROVIDERS = (PROVIDER_GROK, PROVIDER_FREEBUFF)
 _llamafile_start_lock = threading.Lock()
+_agent_lock = threading.Lock()
+_freebuff_cached: list[str] | None = None
+_freebuff_cached_ok = False
 _sudo_lock = threading.Lock()
+_usage_lock = threading.Lock()
+_usage_cache: dict[str, Any] = {"at": 0.0, "body": None}
+USAGE_TTL_SEC = 15.0
+USAGE_STALE_SEC = 120.0
+BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 
 HERE = Path(__file__).resolve().parent
 WWW = HERE / "www"
@@ -70,6 +84,192 @@ def clip_path() -> Path:
     local = os.environ.get("LOCALAPPDATA")
     base = Path(local) if local else Path.home() / "AppData" / "Local"
     return base / "adjutant" / "adjutant-online.wav"
+
+
+def grok_home() -> Path:
+    env = os.environ.get("GROK_HOME")
+    return Path(env) if env else Path.home() / ".grok"
+
+
+def _parse_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def load_cli_auth(path: Path | None = None) -> dict[str, str] | None:
+    """Session token for the CLI proxy. The key stays in this process."""
+    auth_path = path or (grok_home() / "auth.json")
+    try:
+        store = json.loads(auth_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(store, dict):
+        return None
+    chosen: dict[str, Any] | None = None
+    for name, entry in store.items():
+        if not isinstance(entry, dict) or not entry.get("key") or not entry.get("user_id"):
+            continue
+        chosen = entry
+        if "auth.x.ai" in str(name):
+            break
+    if chosen is None:
+        return None
+    return {"key": str(chosen["key"]), "user_id": str(chosen["user_id"])}
+
+
+def grok_client_version(home: Path | None = None) -> str:
+    path = (home or grok_home()) / "version.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "0.0.0"
+    version = payload.get("version") if isinstance(payload, dict) else None
+    return str(version) if version else "0.0.0"
+
+
+def interpret_credits(payload: Any) -> dict[str, Any]:
+    """Weekly pool from GetGrokCreditsConfig. xAI reports a percent, not a token cap."""
+    config = payload.get("config") if isinstance(payload, dict) else None
+    if not isinstance(config, dict):
+        return {"ok": False, "error": "billing response had no config"}
+    used = config.get("creditUsagePercent")
+    if isinstance(used, bool) or not isinstance(used, (int, float)):
+        return {"ok": False, "error": "billing response had no usage percent"}
+    used_f = float(used)
+    period = config.get("currentPeriod")
+    if not isinstance(period, dict):
+        period = {}
+    build_percent = None
+    products = config.get("productUsage")
+    if isinstance(products, list):
+        for row in products:
+            if not isinstance(row, dict) or row.get("product") != "GrokBuild":
+                continue
+            pct = row.get("usagePercent")
+            if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+                build_percent = float(pct)
+    prepaid = None
+    balance = config.get("prepaidBalance")
+    if isinstance(balance, dict):
+        cents = balance.get("val")
+        if isinstance(cents, (int, float)) and not isinstance(cents, bool):
+            prepaid = int(cents)
+    return {
+        "ok": True,
+        "usedPercent": used_f,
+        "remainingPercent": max(0.0, 100.0 - used_f),
+        "grokBuildPercent": build_percent,
+        "periodStart": period.get("start") or config.get("billingPeriodStart"),
+        "periodEnd": period.get("end") or config.get("billingPeriodEnd"),
+        "periodType": period.get("type"),
+        "prepaidCents": prepaid,
+    }
+
+
+def period_token_usage(sessions_root: Path, start: datetime, end: datetime) -> dict[str, int]:
+    """Sum turn tokens whose end time falls in [start, end). Session totals are not added."""
+    incoming = outgoing = total = sessions = 0
+    if sessions_root.is_dir():
+        for path in sessions_root.rglob("usage.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            hit = False
+            for turn in data.get("turns") or []:
+                if not isinstance(turn, dict):
+                    continue
+                ended = _parse_dt(turn.get("endedAt"))
+                if ended is None or ended < start or ended >= end:
+                    continue
+                hit = True
+                inp = int(turn.get("inputTokens") or 0)
+                out = int(turn.get("outputTokens") or 0)
+                raw_total = turn.get("totalTokens")
+                incoming += inp
+                outgoing += out
+                total += int(raw_total) if isinstance(raw_total, int) else inp + out
+            if hit:
+                sessions += 1
+    return {
+        "input": incoming,
+        "output": outgoing,
+        "total": total,
+        "sessions": sessions,
+    }
+
+
+def fetch_credits(auth: dict[str, str], home: Path | None = None, timeout: float = 15.0) -> dict[str, Any]:
+    request = urllib.request.Request(
+        BILLING_URL,
+        headers={
+            "Authorization": f"Bearer {auth['key']}",
+            "X-XAI-Token-Auth": "xai-grok-cli",
+            "x-userid": auth["user_id"],
+            "x-grok-client-version": grok_client_version(home),
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "error": f"billing HTTP {exc.code}"}
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return {"ok": False, "error": "billing request failed"}
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {"ok": False, "error": "billing response was not JSON"}
+    return interpret_credits(payload)
+
+
+def usage_snapshot(home: Path | None = None) -> dict[str, Any]:
+    """Remaining weekly allowance plus tokens this PC recorded in that window."""
+    now = time.monotonic()
+    with _usage_lock:
+        cached = _usage_cache.get("body")
+        cached_at = float(_usage_cache.get("at") or 0.0)
+        if isinstance(cached, dict) and cached.get("ok") and now - cached_at < USAGE_TTL_SEC:
+            return cached
+
+    root = home or grok_home()
+    auth = load_cli_auth(root / "auth.json")
+    if auth is None:
+        body: dict[str, Any] = {"ok": False, "error": "Grok is not signed in"}
+    else:
+        body = fetch_credits(auth, root)
+        if body.get("ok"):
+            start = _parse_dt(body.get("periodStart"))
+            end = _parse_dt(body.get("periodEnd"))
+            if start is not None and end is not None:
+                body["tokens"] = period_token_usage(root / "sessions", start, end)
+            else:
+                body["tokens"] = None
+            body["note"] = "xAI reports this pool as a percent of the weekly allowance, not a token cap."
+
+    with _usage_lock:
+        if body.get("ok"):
+            _usage_cache["at"] = time.monotonic()
+            _usage_cache["body"] = body
+            return body
+        cached = _usage_cache.get("body")
+        cached_at = float(_usage_cache.get("at") or 0.0)
+        if isinstance(cached, dict) and cached.get("ok") and time.monotonic() - cached_at < USAGE_STALE_SEC:
+            stale = dict(cached)
+            stale["stale"] = True
+            return stale
+    return body
 
 
 def agent_path() -> str | None:
@@ -321,8 +521,8 @@ async def ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
 def pty_env(cols: int, rows: int, grok_palette: bool = False) -> dict[str, str]:
     """Environment for ConPTY children.
 
-    Grok's TUI has no custom theme files. Inside Adjutant we drop it to 16-color
-    so GrokNight quantizes onto the xterm.js palette (Adjutant red HUD).
+    Agent sessions advertise truecolor so Oscura Midnight can render as designed.
+    Override the theme with ADJUTANT_GROK_THEME if needed.
     """
     env = os.environ.copy()
     env["COLUMNS"] = str(cols)
@@ -330,18 +530,14 @@ def pty_env(cols: int, rows: int, grok_palette: bool = False) -> dict[str, str]:
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["ADJUTANT_ELEVATED"] = "1" if is_elevated() else "0"
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
     if grok_palette:
-        env["TERM"] = "xterm"
-        env.pop("COLORTERM", None)
-        env.pop("LC_COLORTERM", None)
-        theme = os.environ.get("ADJUTANT_GROK_THEME") or "groknight"
+        theme = os.environ.get("ADJUTANT_GROK_THEME") or "oscura-midnight"
         env["GROK_THEME"] = theme
         env["LC_GROK_THEME"] = theme
         env["GROK_APPEARANCE"] = "dark"
         env["LC_GROK_APPEARANCE"] = "dark"
-    else:
-        env["TERM"] = "xterm-256color"
-        env["COLORTERM"] = "truecolor"
     return env
 
 
@@ -374,6 +570,15 @@ class ConsoleServer:
         sess = Session(sid, cwd, argv, mode)
         self.sessions[sid] = sess
         return sess
+
+    def _session_cwd(self, from_id: str) -> str:
+        src = self.sessions.get(from_id)
+        if src and src.cwd and os.path.isdir(src.cwd):
+            return src.cwd
+        for sess in self.sessions.values():
+            if sess.cwd and os.path.isdir(sess.cwd):
+                return sess.cwd
+        return os.getcwd()
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(
@@ -457,6 +662,9 @@ class ConsoleServer:
                 {"ok": True, "pid": os.getpid(), "elevated": is_elevated()},
             )
             return
+        if method == "GET" and path == "/api/usage":
+            await self._send_json(writer, await asyncio.to_thread(usage_snapshot))
+            return
         if method == "GET" and path == "/api/meta":
             await self._send_json(
                 writer,
@@ -466,6 +674,45 @@ class ConsoleServer:
                     "has_sound": clip_path().is_file(),
                     "platform": "windows",
                     "elevated": is_elevated(),
+                },
+            )
+            return
+        if method == "GET" and path == "/api/agent":
+            await self._send_json(writer, await asyncio.to_thread(agent_status))
+            return
+        if method == "POST" and path == "/api/agent":
+            try:
+                payload = json.loads(body.decode() or "{}")
+            except json.JSONDecodeError:
+                await self._send_status(writer, HTTPStatus.BAD_REQUEST)
+                return
+            provider = str(payload.get("provider") or "")
+            persist = bool(payload.get("persist", True))
+            await self._send_json(
+                writer, await asyncio.to_thread(select_provider, provider, persist)
+            )
+            return
+        if method == "POST" and path == "/api/session/switch":
+            try:
+                payload = json.loads(body.decode() or "{}")
+            except json.JSONDecodeError:
+                await self._send_status(writer, HTTPStatus.BAD_REQUEST)
+                return
+            provider = str(payload.get("provider") or "")
+            from_id = str(payload.get("from") or "")
+            prepared = await asyncio.to_thread(prepare_switched_session, provider)
+            if not prepared.get("ok"):
+                await self._send_json(writer, prepared)
+                return
+            cwd = self._session_cwd(from_id)
+            sess = self.create_session(cwd, prepared["argv"], prepared["mode"])
+            await self._send_json(
+                writer,
+                {
+                    "ok": True,
+                    "id": sess.id,
+                    "provider": prepared["provider"],
+                    "mode": prepared["mode"],
                 },
             )
             return
@@ -774,6 +1021,8 @@ class ConsoleServer:
         sess.out_q = q
         pty = ConPTY()
         env = pty_env(cols, rows, grok_palette=sess.mode == "AGENT")
+        if sess.mode == "FREEBUFF":
+            env["FORCE_COLOR"] = "1"
         cwd = sess.cwd if sess.cwd and os.path.isdir(sess.cwd) else os.getcwd()
         pty.spawn(sess.argv, cwd, cols, rows, env=env)
 
@@ -800,6 +1049,311 @@ class ConsoleServer:
             sess.pty = None
         sess.pid = None
         self.sessions.pop(sess.id, None)
+
+
+def reset_agent_cache() -> None:
+    global _freebuff_cached, _freebuff_cached_ok
+    _freebuff_cached = None
+    _freebuff_cached_ok = False
+
+
+def agent_pref_path() -> Path:
+    return _state_dir() / "agent.json"
+
+
+def load_agent_provider() -> str:
+    try:
+        data = json.loads(agent_pref_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return PROVIDER_GROK
+    name = data.get("provider") if isinstance(data, dict) else None
+    if name in PROVIDERS:
+        return str(name)
+    return PROVIDER_GROK
+
+
+def save_agent_provider(name: str) -> None:
+    if name not in PROVIDERS:
+        return
+    path = agent_pref_path()
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"provider": name}, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        tmp.chmod(0o600)
+    tmp.replace(path)
+
+
+def _node_exe() -> str | None:
+    return shutil.which("node") or shutil.which("node.exe")
+
+
+def _npm_exe() -> str | None:
+    return shutil.which("npm") or shutil.which("npm.cmd")
+
+
+def _argv_for_path(path: Path) -> list[str] | None:
+    if not path.is_file():
+        return None
+    suffix = path.suffix.lower()
+    if suffix in {".js", ".mjs", ".cjs"}:
+        node = _node_exe()
+        if not node:
+            return None
+        return [node, str(path)]
+    if os.name == "nt" and suffix in {".cmd", ".bat"}:
+        return [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/c", str(path)]
+    return [str(path)]
+
+
+def _package_bin_script(pkg_dir: Path) -> Path | None:
+    meta_path = pkg_dir / "package.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    bin_field = meta.get("bin") if isinstance(meta, dict) else None
+    rel: str | None = None
+    if isinstance(bin_field, str):
+        rel = bin_field
+    elif isinstance(bin_field, dict):
+        chosen = bin_field.get("freebuff")
+        if isinstance(chosen, str):
+            rel = chosen
+        else:
+            for value in bin_field.values():
+                if isinstance(value, str):
+                    rel = value
+                    break
+    if not rel:
+        return None
+    script = (pkg_dir / rel).resolve()
+    return script if script.is_file() else None
+
+
+def _launch_from_bin_dir(bin_dir: Path) -> list[str] | None:
+    node = _node_exe()
+    packages = [
+        bin_dir / "node_modules" / "freebuff",
+        bin_dir.parent / "lib" / "node_modules" / "freebuff",
+        bin_dir.parent / "node_modules" / "freebuff",
+    ]
+    for pkg in packages:
+        script = _package_bin_script(pkg)
+        if script and node:
+            return [node, str(script)]
+    for name in ("freebuff", "freebuff.exe", "freebuff.cmd", "freebuff.bat"):
+        argv = _argv_for_path(bin_dir / name)
+        if argv:
+            return argv
+    return None
+
+
+def _npm_cmd(args: list[str], timeout: float) -> Any:
+    import subprocess
+
+    npm = _npm_exe()
+    if not npm:
+        raise OSError("npm not found")
+    if os.name == "nt":
+        return subprocess.run(
+            subprocess.list2cmdline([npm, *args]),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    return subprocess.run(
+        [npm, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _npm_global_bin() -> Path | None:
+    import subprocess
+
+    if not _npm_exe():
+        return None
+    try:
+        proc = _npm_cmd(["prefix", "-g"], 30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if proc.returncode != 0 or not lines:
+        return None
+    root = Path(lines[-1])
+    if not root.is_dir():
+        return None
+    if os.name == "nt":
+        return root
+    bin_dir = root / "bin"
+    return bin_dir if bin_dir.is_dir() else root
+
+
+def _resolve_freebuff() -> list[str] | None:
+    override = os.environ.get("ADJUTANT_FREEBUFF")
+    if override:
+        return _argv_for_path(Path(override))
+    found = shutil.which("freebuff")
+    if found:
+        path = Path(found)
+        if os.name == "nt" and path.suffix.lower() in {".cmd", ".bat"}:
+            launched = _launch_from_bin_dir(path.parent)
+            if launched:
+                return launched
+        argv = _argv_for_path(path)
+        if argv:
+            return argv
+    bin_dir = _npm_global_bin()
+    if bin_dir is None:
+        return None
+    return _launch_from_bin_dir(bin_dir)
+
+
+def freebuff_argv() -> list[str] | None:
+    global _freebuff_cached, _freebuff_cached_ok
+    if _freebuff_cached_ok:
+        return list(_freebuff_cached) if _freebuff_cached else None
+    argv = _resolve_freebuff()
+    _freebuff_cached = argv
+    _freebuff_cached_ok = True
+    return list(argv) if argv else None
+
+
+def _proc_tail(proc: Any) -> str:
+    text = f"{getattr(proc, 'stderr', '') or ''}\n{getattr(proc, 'stdout', '') or ''}"
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines[-1][:300] if lines else ""
+
+
+def install_freebuff() -> dict[str, Any]:
+    """Install the freebuff CLI the first time Adjutant FB is selected.
+
+    The original A.UI install does not add this agent. Later selections reuse
+    the binary already on disk.
+    """
+    import subprocess
+
+    if freebuff_argv():
+        return {"ok": True, "installed": True, "already": True}
+    if not _npm_exe():
+        return {
+            "ok": False,
+            "installed": False,
+            "already": False,
+            "error": "Node.js npm is required to install freebuff",
+        }
+    print("adjutant: installing freebuff (npm install -g freebuff)", flush=True)
+    try:
+        proc = _npm_cmd(["install", "-g", "--no-fund", "--no-audit", "freebuff"], 600)
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "installed": False,
+            "already": False,
+            "error": "npm install -g freebuff timed out",
+        }
+    except OSError as exc:
+        return {"ok": False, "installed": False, "already": False, "error": str(exc)}
+    reset_agent_cache()
+    if proc.returncode != 0 or not freebuff_argv():
+        detail = _proc_tail(proc) or f"npm exited {proc.returncode}"
+        return {"ok": False, "installed": False, "already": False, "error": detail}
+    return {"ok": True, "installed": True, "already": False}
+
+
+def provider_command(provider: str) -> tuple[list[str], str] | None:
+    if provider == PROVIDER_FREEBUFF:
+        argv = freebuff_argv()
+        if not argv:
+            return None
+        return list(argv), "FREEBUFF"
+    if provider != PROVIDER_GROK:
+        return None
+    agent = agent_path()
+    if not agent:
+        return None
+    return [agent], "AGENT"
+
+
+def select_provider(provider: str, persist: bool = True) -> dict[str, Any]:
+    if provider not in PROVIDERS:
+        return {
+            "ok": False,
+            "provider": load_agent_provider(),
+            "error": "unknown coding agent",
+        }
+    with _agent_lock:
+        if provider == PROVIDER_FREEBUFF:
+            installed = install_freebuff()
+            if not installed.get("ok"):
+                installed["provider"] = load_agent_provider()
+                return installed
+            if persist:
+                save_agent_provider(PROVIDER_FREEBUFF)
+            return {
+                "ok": True,
+                "provider": PROVIDER_FREEBUFF,
+                "installed": True,
+                "already": bool(installed.get("already")),
+                "mode": "FREEBUFF",
+            }
+        if not agent_path():
+            return {
+                "ok": False,
+                "provider": load_agent_provider(),
+                "installed": False,
+                "error": "Grok Build is not installed",
+            }
+        if persist:
+            save_agent_provider(PROVIDER_GROK)
+        return {
+            "ok": True,
+            "provider": PROVIDER_GROK,
+            "installed": True,
+            "already": True,
+            "mode": "AGENT",
+        }
+
+
+def agent_status() -> dict[str, Any]:
+    provider = load_agent_provider()
+    freebuff_ready = freebuff_argv() is not None
+    if provider == PROVIDER_FREEBUFF and not freebuff_ready:
+        provider = PROVIDER_GROK
+    return {
+        "ok": True,
+        "provider": provider,
+        "freebuffInstalled": freebuff_ready,
+        "grokInstalled": agent_path() is not None,
+        "choices": [
+            {"id": PROVIDER_GROK, "label": "Grok (adjutant)"},
+            {"id": PROVIDER_FREEBUFF, "label": "Adjutant FB"},
+        ],
+    }
+
+
+def prepare_switched_session(provider: str) -> dict[str, Any]:
+    if provider not in PROVIDERS:
+        return {
+            "ok": False,
+            "error": "unknown coding agent",
+            "provider": load_agent_provider(),
+        }
+    cmd = provider_command(provider)
+    if cmd is None:
+        error = (
+            "freebuff is not installed"
+            if provider == PROVIDER_FREEBUFF
+            else "Grok Build is not installed"
+        )
+        return {"ok": False, "error": error, "provider": load_agent_provider()}
+    argv, mode = cmd
+    return {"ok": True, "provider": provider, "argv": list(argv), "mode": mode}
 
 
 def llamafile_base() -> str:
@@ -1210,6 +1764,11 @@ def serve_main(bind: str, port: int) -> None:
 def build_argv(shell: bool, agent_args: list[str]) -> tuple[list[str], str]:
     if shell:
         return default_shell(), "SHELL"
+    if load_agent_provider() == PROVIDER_FREEBUFF:
+        cmd = provider_command(PROVIDER_FREEBUFF)
+        if cmd:
+            argv, mode = cmd
+            return [*argv, *agent_args], mode
     agent = agent_path()
     if not agent:
         raise SystemExit(
@@ -1269,7 +1828,7 @@ def main() -> None:
         return
     if args.version:
         ver_path = HERE / "VERSION"
-        ver = ver_path.read_text(encoding="utf-8").strip() if ver_path.is_file() else "0.2.7-windows"
+        ver = ver_path.read_text(encoding="utf-8").strip() if ver_path.is_file() else "0.2.8-windows"
         print(f"adjutant-ui {ver}")
         return
     if should_relaunch_elevated(args.elevated, is_elevated()):

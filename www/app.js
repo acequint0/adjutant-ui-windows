@@ -29,6 +29,7 @@
   const llamaOffHint = $("llama-off-hint");
 
   const SUBTITLE_AGENT = "COMMAND CONSOLE // GROK BUILD";
+  const SUBTITLE_FB = "COMMAND CONSOLE // FREEBUFF";
   const SUBTITLE_LLAMA = "LOCAL LLM // 127.0.0.1:8080";
   const LLAMAFILE_FALLBACK = "http://127.0.0.1:8080/";
 
@@ -38,6 +39,11 @@
   let llamaLoaded = false;
   let grokLink = "";
   let modeBeforeLlama = metaMode.textContent || "PTY";
+  let agentProvider = "grok";
+  let agentBusy = false;
+  let freebuffInstalled = false;
+  const agentSubtitle = () =>
+    agentProvider === "freebuff" ? SUBTITLE_FB : SUBTITLE_AGENT;
 
   const setLink = (mode, origin) => {
     if (origin !== "llama") grokLink = mode;
@@ -58,8 +64,93 @@
   tick();
   setInterval(tick, 1000);
 
+  const allowMeter = $("allow-meter");
+  const allowLeft = $("allow-left");
+  const allowFill = $("allow-fill");
+  const allowTok = $("allow-tok");
+
+  const compactTokens = (n) => {
+    const abs = Math.abs(n);
+    const units = [
+      [1e9, "B"],
+      [1e6, "M"],
+      [1e3, "K"],
+    ];
+    for (const [div, suffix] of units) {
+      if (abs >= div) {
+        const value = n / div;
+        const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+        return value.toFixed(digits).replace(/\.0+$/, "").replace(/(\.\d)0$/, "$1") + suffix;
+      }
+    }
+    return String(Math.round(n));
+  };
+
+  const paintAllowance = (meta) => {
+    if (!allowMeter || !allowLeft || !allowFill || !allowTok) return;
+    if (!meta || !meta.ok || typeof meta.remainingPercent !== "number") {
+      allowLeft.textContent = "--";
+      allowFill.style.width = "0%";
+      allowTok.textContent = "-- TOK";
+      allowMeter.className = "allow-meter";
+      allowMeter.title = (meta && meta.error) || "Weekly allowance unavailable";
+      return;
+    }
+    const left = Math.max(0, meta.remainingPercent);
+    const used = typeof meta.usedPercent === "number" ? meta.usedPercent : 100 - left;
+    const shown = Number.isInteger(left) ? String(left) : left.toFixed(1).replace(/\.0$/, "");
+    allowLeft.textContent = shown + "%";
+    allowFill.style.width = Math.min(100, left) + "%";
+    const band = left <= 1 ? "critical" : left <= 20 ? "alert" : left <= 75 ? "warn" : "ok";
+    allowMeter.className = "allow-meter " + band;
+    const tokens = meta.tokens;
+    if (tokens && typeof tokens.total === "number") {
+      allowTok.textContent = "USED " + compactTokens(tokens.total) + " TOK";
+    } else {
+      allowTok.textContent = "USED -- TOK";
+    }
+    const reset = meta.periodEnd ? new Date(meta.periodEnd) : null;
+    const resetText =
+      reset && !Number.isNaN(reset.getTime())
+        ? reset.toLocaleString(undefined, {
+            month: "short",
+            day: "numeric",
+            hour: "numeric",
+            minute: "2-digit",
+          })
+        : "the period end";
+    const build =
+      typeof meta.grokBuildPercent === "number" ? meta.grokBuildPercent.toFixed(1) + "%" : "n/a";
+    const prepaid =
+      typeof meta.prepaidCents === "number" ? "$" + (meta.prepaidCents / 100).toFixed(2) : "n/a";
+    const recorded =
+      tokens && typeof tokens.total === "number" ? tokens.total.toLocaleString() : "unknown";
+    allowMeter.title = [
+      "Weekly pool remaining. This number falls as the account is used.",
+      used.toFixed(1) + "% used. Grok Build accounts for " + build + " of the pool.",
+      "Resets " + resetText + ".",
+      "This PC has recorded " + recorded + " tokens since the window opened.",
+      "Prepaid balance " + prepaid + ".",
+      meta.note || "",
+      meta.stale ? "Last good reading; the latest check failed." : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  };
+
+  const loadAllowance = async () => {
+    try {
+      const resp = await fetch("/api/usage", { cache: "no-store" });
+      paintAllowance(await resp.json());
+    } catch (err) {
+      paintAllowance({ ok: false, error: err && err.message ? err.message : "usage check failed" });
+    }
+  };
+  loadAllowance();
+  setInterval(loadAllowance, 15000);
+
   const lines = [
-    { at: 60, text: "UED COMMAND INTERFACE  //  REV 0.2.6-WIN" },
+    { at: 60, text: "UED COMMAND INTERFACE  //  REV 0.2.8-WIN" },
     { at: 220, text: "COMMS ARRAY ............... READY" },
     { at: 380, text: "AUTH TOKEN ................ LOCAL-ONLY" },
     { at: 540, text: "CONPTY ALLOCATOR .......... OK" },
@@ -112,11 +203,37 @@
     brightWhite: "#fff4f4",
   };
 
+  const TERM_THEME_FB = {
+    background: "#020814",
+    foreground: "#d6e6ff",
+    cursor: "#3d8bff",
+    cursorAccent: "#020814",
+    selectionBackground: "#14386a",
+    selectionForeground: "#d6e6ff",
+    black: "#00040c",
+    red: "#3d8bff",
+    green: "#7dffc3",
+    yellow: "#ffd27a",
+    blue: "#6aa6ff",
+    magenta: "#8eb6ff",
+    cyan: "#9fd4ff",
+    white: "#d6e6ff",
+    brightBlack: "#7f9cc4",
+    brightRed: "#8eb6ff",
+    brightGreen: "#b6ffe0",
+    brightYellow: "#ffe2a8",
+    brightBlue: "#3d8bff",
+    brightMagenta: "#c5dcff",
+    brightCyan: "#d6f0ff",
+    brightWhite: "#f4f8ff",
+  };
+
   const TAB_NAMES = ["alpha", "beta", "omega"];
   const panes = {};
   let activeName = "alpha";
   let openCount = 0;
   let failCount = 0;
+  let consoleReady = false;
 
   const tabIds = {
     alpha: params.get("alpha") || sessionId,
@@ -190,7 +307,7 @@
       letterSpacing: 0,
       scrollback: 8000,
       allowProposedApi: true,
-      theme: TERM_THEME,
+      theme: agentProvider === "freebuff" ? TERM_THEME_FB : TERM_THEME,
     });
     const fit = new FitAddonCtor();
     term.loadAddon(fit);
@@ -307,11 +424,13 @@
       setLink("bad");
       boot.classList.add("error");
       bootHint.textContent = "NO SESSION  //  RUN  adjutant";
+      consoleReady = true;
       return;
     }
     await ensureTabIds();
     TAB_NAMES.forEach((name) => connectPane(name, tabIds[name]));
     showTab("alpha");
+    consoleReady = true;
   };
 
   document.querySelectorAll(".chan-tab").forEach((btn) => {
@@ -422,7 +541,7 @@
     llamaOn = on;
     document.documentElement.classList.toggle("llama", on);
     btnLlama.setAttribute("aria-pressed", on ? "true" : "false");
-    subtitle.textContent = on ? SUBTITLE_LLAMA : SUBTITLE_AGENT;
+    subtitle.textContent = on ? SUBTITLE_LLAMA : agentSubtitle();
     if (!on) {
       llamaWrap.hidden = true;
       llamaWrap.classList.remove("offline", "starting");
@@ -514,6 +633,231 @@
     if (llamaBusy) return;
     setLlama(!llamaOn);
   });
+
+  const btnAgent = $("btn-agent");
+  const agentMenu = $("agent-menu");
+  const agentNote = $("agent-note");
+  const agentInstall = $("agent-install");
+  const agentInstallTitle = $("agent-install-title");
+  const agentInstallBody = $("agent-install-body");
+  const agentInstallHint = $("agent-install-hint");
+
+  const closeAgentMenu = () => {
+    if (!agentMenu || !btnAgent) return;
+    agentMenu.hidden = true;
+    btnAgent.setAttribute("aria-expanded", "false");
+  };
+
+  const openAgentMenu = () => {
+    if (!agentMenu || !btnAgent) return;
+    agentMenu.hidden = false;
+    btnAgent.setAttribute("aria-expanded", "true");
+  };
+
+  const setAgentNote = (text) => {
+    if (!agentNote) return;
+    agentNote.hidden = !text;
+    agentNote.textContent = text || "";
+  };
+
+  const showAgentInstall = (title, body, hint) => {
+    if (!agentInstall) return;
+    agentInstall.hidden = false;
+    if (agentInstallTitle) agentInstallTitle.textContent = title;
+    if (agentInstallBody) agentInstallBody.textContent = body;
+    if (agentInstallHint) agentInstallHint.textContent = hint;
+  };
+
+  const hideAgentInstall = () => {
+    if (agentInstall) agentInstall.hidden = true;
+  };
+
+  const paintAgent = (provider) => {
+    agentProvider = provider === "freebuff" ? "freebuff" : "grok";
+    const fb = agentProvider === "freebuff";
+    document.documentElement.classList.toggle("fb", fb);
+    document.querySelectorAll(".agent-choice").forEach((btn) => {
+      const on = btn.getAttribute("data-provider") === agentProvider;
+      btn.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    const theme = fb ? TERM_THEME_FB : TERM_THEME;
+    TAB_NAMES.forEach((name) => {
+      const pane = panes[name];
+      if (!pane || !pane.term || !pane.term.options) return;
+      try {
+        pane.term.options.theme = theme;
+      } catch {
+        /* ignore */
+      }
+    });
+    if (!llamaOn) subtitle.textContent = agentSubtitle();
+  };
+
+  const rememberTabs = () => {
+    try {
+      const u = new URL(location.href);
+      if (tabIds.alpha) {
+        u.searchParams.set("s", tabIds.alpha);
+        u.searchParams.set("alpha", tabIds.alpha);
+      }
+      if (tabIds.beta) u.searchParams.set("beta", tabIds.beta);
+      if (tabIds.omega) u.searchParams.set("omega", tabIds.omega);
+      history.replaceState({}, "", u);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const detachPane = (pane) => {
+    if (!pane || !pane.ws) return;
+    const ws = pane.ws;
+    pane.ws = null;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    try {
+      ws.close();
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const replacePaneSession = (name, sid) => {
+    const pane = panes[name];
+    if (!pane) return;
+    detachPane(pane);
+    try {
+      pane.term.reset();
+    } catch {
+      /* ignore */
+    }
+    pane.cwd = "";
+    pane.mode = "";
+    connectPane(name, sid);
+  };
+
+  const loadAgent = async () => {
+    try {
+      const resp = await fetch("/api/agent", { cache: "no-store" });
+      const meta = await resp.json();
+      freebuffInstalled = Boolean(meta && meta.freebuffInstalled);
+      if (meta && meta.provider) paintAgent(meta.provider);
+    } catch {
+      /* keep the default Grok wrap */
+    }
+  };
+
+  const selectAgent = async (provider) => {
+    if (!consoleReady || agentBusy) return;
+    if (provider !== "grok" && provider !== "freebuff") return;
+    closeAgentMenu();
+    if (provider === agentProvider) return;
+    agentBusy = true;
+    if (btnAgent) btnAgent.disabled = true;
+    const previous = agentProvider;
+    if (llamaOn) await setLlama(false);
+    paintAgent(provider);
+    if (provider === "freebuff" && !freebuffInstalled) {
+      showAgentInstall("INSTALLING ADJUTANT FB", "npm install -g freebuff", "FIRST RUN");
+    } else if (provider === "freebuff") {
+      showAgentInstall("STARTING ADJUTANT FB", "FREEBUFF SESSION", "WRAP");
+    } else {
+      showAgentInstall("STARTING GROK", "ADJUTANT SESSION", "WRAP");
+    }
+    try {
+      const resp = await fetch("/api/agent", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider, persist: false }),
+      });
+      const meta = await resp.json();
+      if (!meta || !meta.ok) {
+        paintAgent(previous);
+        const err = (meta && meta.error) || "agent switch failed";
+        setAgentNote(String(err).slice(0, 180));
+        showAgentInstall(
+          provider === "freebuff" ? "ADJUTANT FB FAILED" : "GROK SWITCH FAILED",
+          String(err).slice(0, 180),
+          "INSTALL"
+        );
+        openAgentMenu();
+        return;
+      }
+      if (provider === "freebuff") freebuffInstalled = true;
+      const createdIds = {};
+      for (const name of TAB_NAMES) {
+        const from = tabIds[name] || tabIds.alpha || "";
+        const sw = await fetch("/api/session/switch", {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ from, provider }),
+        });
+        const created = await sw.json();
+        if (!created || !created.ok || !created.id) {
+          throw new Error((created && created.error) || "session switch failed");
+        }
+        createdIds[name] = created.id;
+      }
+      const saved = await fetch("/api/agent", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider, persist: true }),
+      });
+      const savedMeta = await saved.json();
+      if (!savedMeta || !savedMeta.ok) {
+        throw new Error((savedMeta && savedMeta.error) || "could not keep the coding agent");
+      }
+      for (const name of TAB_NAMES) {
+        tabIds[name] = createdIds[name];
+        if (panes[name]) replacePaneSession(name, createdIds[name]);
+      }
+      rememberTabs();
+      setAgentNote("");
+      hideAgentInstall();
+      paintAgent(meta.provider || provider);
+      const pane = activePane();
+      if (pane) pane.term.focus();
+    } catch (err) {
+      paintAgent(previous);
+      const message = err && err.message ? err.message : String(err);
+      setAgentNote(message.slice(0, 180));
+      showAgentInstall(
+        provider === "freebuff" ? "ADJUTANT FB FAILED" : "GROK SWITCH FAILED",
+        message.slice(0, 180),
+        provider === "freebuff" ? "FREEBUFF" : "GROK"
+      );
+      openAgentMenu();
+    } finally {
+      agentBusy = false;
+      if (btnAgent) btnAgent.disabled = false;
+    }
+  };
+
+  if (btnAgent && agentMenu) {
+    btnAgent.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (agentMenu.hidden) openAgentMenu();
+      else closeAgentMenu();
+    });
+    agentMenu.querySelectorAll(".agent-choice").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        selectAgent(btn.getAttribute("data-provider") || "");
+      });
+    });
+    document.addEventListener("click", (ev) => {
+      if (!agentMenu.hidden && !ev.target.closest("#agent-dock")) closeAgentMenu();
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") closeAgentMenu();
+    });
+  }
 
   let sudoBusy = false;
   let sudoAppInstalled = false;
@@ -676,6 +1020,7 @@
   const start = async () => {
     await typeLines();
     await new Promise((r) => setTimeout(r, 420));
+    await loadAgent();
     await connect();
   };
 

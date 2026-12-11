@@ -1,4 +1,4 @@
-# Adjutant UI 0.2.7 (Windows)
+# Adjutant UI 0.2.8 (Windows)
 
 **A.UI** is the short name for Adjutant UI in docs and prompts. The two names are the same product.
 
@@ -35,12 +35,15 @@ From this folder:
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-No admin needed. The installer prepends this folder to your **user** PATH, writes Start Menu + Desktop shortcuts, and binds **Ctrl+Alt+A**.
+No admin needed. The installer only installs **0.2.8-windows**. It prepends this folder to your **user** PATH, writes Start Menu + Desktop shortcuts, and binds **Ctrl+Alt+A**.
+
+In an interactive window it asks whether to also install the freebuff agent. `-Freebuff` installs it (`npm install -g freebuff`) without asking. `-NoFreebuff` skips it. Node.js npm has to be on PATH for that install. Re-run this script to update the shortcuts for this same version.
 
 In-place is the default. To copy into LocalAppData instead:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Prefix "$env:LOCALAPPDATA\adjutant-ui"
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Freebuff
 ```
 
 Run without installing:
@@ -73,6 +76,10 @@ The console header has **IMAGINE** and **GROK** buttons. The console has three G
 The footer **SUDO** switch enables or disables Windows 11 `sudo` (inline / `normal` mode). Turning it **on** needs an elevated Adjutant (Run as administrator) because the setting lives in HKLM. Turning it **off** from an already-elevated console does not prompt again. This is the Windows analogue of the Linux NOPASSWD toggle — it does **not** disable UAC, and it does not grant passwordless admin to the whole machine.
 
 The footer **LLAMAFILE** button starts `%USERPROFILE%\llamafile-pentest\run.bat` (or `run.ps1` / `*.llamafile.exe`) if nothing is listening on `127.0.0.1:8080`, flips the console green, and wraps that UI. Override with `ADJUTANT_LLAMAFILE` / `ADJUTANT_LLAMAFILE_ROOT`.
+
+The header shows the weekly Grok Build allowance that is still left. xAI reports that pool as a percent. The meter counts it down from the tokens this PC recorded in the current window.
+
+The footer **Coding agent** button sits beside LLAMAFILE. It opens two choices. **Grok (adjutant)** is the default and keeps this red console around Grok Build. **Adjutant FB** turns the console blue and wraps the `freebuff` CLI in the same terminal sessions. Install can add that agent up front with `-Freebuff`. If it is still missing, the first Adjutant FB selection runs `npm install -g freebuff`. Later launches remember the choice. Override the binary with `ADJUTANT_FREEBUFF`.
 
 ## Uninstall
 
